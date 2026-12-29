@@ -1,0 +1,39 @@
+[project]
+name = "open-raven"
+version = "0.1.0"
+description = "RAVEN (CVPR 2026): chirp-wise state-space radar encoder for detection and segmentation, reimplemented on Tartan*"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch>=2.12,<2.13",
+    "numpy>=2.0",
+    "pyyaml>=6.0",
+    "scipy>=1.14",
+    "opencv-python-headless>=4.8.1",
+    "matplotlib>=3.9",
+    # Tartan* SDK (private): radar iqz codec, lidar/label loaders, calibration.
+    "tartanstar",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.11"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+# Pinned to the SDK commit the code was developed against (main, 2026-12-14).
+tartanstar = { git = "ssh://git@github.com/RadarML/tartanstar.git", rev = "00ec961c7ddc23d1f3edb0f1d0223e3204df3b8d" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+markers = ["tartanstar: needs the Tartan* dataset on disk (skipped when absent)"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["F722", "F821", "E741"]
