@@ -1,0 +1,164 @@
+# RAVEN on Tartan* (TI AWR1843AOP: 3 TX x 4 RX in TDM, continuous chirp
+# stream); see train.py. The README relates each value to the paper.
+#
+#   uv run train.py meta.version=baseline
+#   uv run train.py meta.version=beams model.front_end=beams
+hydra:
+  run:
+    dir: ${meta.results}/${meta.name}/${meta.version}
+  callbacks:
+    prevent_overwrite:
+      _target_: nrdk.config.PreventHydraOverwrite
+
+meta:
+  results: /data0/projects/open-raven/results
+  name: raven
+  version: ???           # name of the run
+  seed: 0
+  steps: 165000          # = the paper's 200 epochs x 6.6k frames / batch 8
+  val_frames: 2000       # validation frames, spread evenly over the split
+  calibration_frames: 64 # ours: training frames for the data-dependent initialisation (0: none)
+  resume: false          # continue from checkpoints/last.ckpt (see slurm/train.sbatch)
+
+data:
+  root: /data1/projects/tartanstar/extracted   # read-only dataset
+  labels: /data0/projects/open-raven/labels    # written by prepare_labels.py
+  val_every: 10          # every 10th training trace is held out for validation
+  train_stride: 1        # labels are made at 2 Hz; train on all of them
+  eval_stride: 4         # evaluate on every 4th (0.5 Hz)
+  background: true       # subtract each recording's static signal (leakage, rig reflections)
+
+# Radar-centred polar BEV grid shared by both tasks.
+grid:
+  _target_: raven.tasks.PolarGrid
+  range_max: 20.42       # m: 512 range bins x 3.989 cm, the radar's full range
+  azimuth_fov: 100.0     # deg: inside the camera coverage that object labels need
+  det_shape: [128, 224]  # 16.0 cm x 0.45 deg cells (the paper's map sizes)
+  seg_shape: [256, 224]  #  8.0 cm x 0.45 deg cells
+  det_radius: [1, 1]     # positives around each object in the detection target (cells; RADIal: 1 x 1)
+
+model:
+  _target_: raven.model.Raven
+  n_rx: 12               # TX-RX virtual channels, each with its own fast-time SSM
+  n_tx: 3                # TX queries of the antenna mixer (physical TX antennas)
+  n_samples: 512
+  n_chirps: 256          # chirp loops per frame (160 ms), as in the paper
+  det_shape: ${grid.det_shape}
+  seg_shape: ${grid.seg_shape}
+  prefixes: [32, 64, 96, 128, 160, 192, 224, 256]
+  exit_block: 32
+  exit_threshold: 0.2
+  input_norm: chirp      # ours: every chirp is scaled to unit RMS ("global": one fixed scale)
+  front_end: channels    # ours: "beams" combines the virtual channels into beams first (TDM variant)
+  # Everything else keeps the defaults of raven.model.RavenConfig (paper values).
+
+labels:                  # prepare_labels.py; see raven.data.LabelConfig
+  _target_: raven.data.LabelConfig
+  n_chirps: ${model.n_chirps}
+  frame_stride: 5        # label every 5th lidar scan (2 Hz)
+  max_sync_error: 0.02
+  max_tilt: 20.0
+  min_range: 0.5
+  height_cap: 0.3
+  obstacle_cell: 0.16
+  obstacle_height: 0.25
+  obstacle_points: 3
+  boundary_opening: 5
+  object_min_score: 0.5
+  object_min_points: 10
+  object_min_range: 1.0
+  object_support: 0.3
+  object_depth: [1.0, 3.0, 1.5, 5.0]   # person, vehicle, cycle, large_vehicle
+  background_blocks: 256 # blocks of 64 chirp loops that estimate a recording's static signal
+
+transforms:
+  _target_: abstract_dataloader.ext.torch.Pipeline
+  sample:
+    _target_: raven.data.ToFrame
+    grid: ${grid}
+  collate:
+    _target_: abstract_dataloader.ext.torch.Collate
+    mode: concat
+
+datamodule:
+  _target_: abstract_dataloader.ext.lightning.ADLDataModule
+  dataset:
+    train: &frames
+      _target_: raven.data.dataset
+      _partial_: true
+      split: train
+      stride: ${data.train_stride}
+      grid: ${grid}
+      n_chirps: ${model.n_chirps}
+      root: ${data.root}
+      labels: ${data.labels}
+      background: ${data.background}
+      val_every: ${data.val_every}
+    val:
+      <<: *frames
+      split: val
+      stride: ${data.eval_stride}
+      samples: ${meta.val_frames}
+    test:
+      <<: *frames
+      split: test
+      stride: ${data.eval_stride}
+  batch_size: 8          # paper
+  num_workers: 10
+  prefetch_factor: 4
+  samples: 8             # validation frames drawn in TensorBoard
+
+objective:
+  _target_: raven.tasks.RavenObjective
+  grid: ${grid}
+  weights: [1.0, 100.0, 100.0]   # classification, regression, segmentation (RADIal)
+  vis_config: {cols: 8, width: 224, height: 256}
+
+optimizer:
+  _target_: raven.run.optimizer
+  _partial_: true
+  lr: 1.0e-4             # paper (Adam)
+  weight_decay: 5.0e-6   # paper
+  steps: ${meta.steps}
+  warmup: 1000           # ours: linear warm-up, then cosine decay to lr_final
+  lr_final: 1.0e-5
+
+lightningmodule:
+  _target_: raven.run.RavenModule
+  model: ${model}
+  objective: ${objective}
+  optimizer: ${optimizer}
+  vis_interval: 5000
+  vis_samples: 8
+  val_prefixes: [32, 64, 256]
+  min_score: 0.05        # detections below this are never produced
+  nms_distance: 0.5      # m
+  match_distance: 1.0    # m: a detection within this of an object is correct
+
+trainer:                 # the accelerator is set by train.py (raven.run.accelerator)
+  _target_: lightning.Trainer
+  devices: 1
+  precision: 32-true
+  max_steps: ${meta.steps}
+  val_check_interval: 5000
+  check_val_every_n_epoch: null
+  log_every_n_steps: 50
+  gradient_clip_val: 1000.0   # ours: safety net against rare gradient spikes (typical norms are far lower)
+  logger:
+    _target_: nrdk.framework.TensorBoardLogger
+    save_dir: ${meta.results}
+    name: ${meta.name}
+    version: ${meta.version}
+  callbacks:
+    - _target_: lightning.pytorch.callbacks.ModelCheckpoint
+      monitor: score/val   # the best: full-frame mIoU + F1 on the validation frames
+      mode: max
+      save_top_k: 1
+    # The latest, at every validation, and `last.ckpt` to resume from (the
+    # first callback writes `last.ckpt` only when the best one changes).
+    - _target_: lightning.pytorch.callbacks.ModelCheckpoint
+      filename: latest-{step}
+      save_top_k: 1
+      save_last: true
+    - _target_: lightning.pytorch.callbacks.LearningRateMonitor
+      logging_interval: step

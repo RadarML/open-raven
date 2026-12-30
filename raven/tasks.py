@@ -1,30 +1,53 @@
 """Task definitions shared by labels, training and evaluation.
 
 * `PolarGrid` -- the radar-centred polar BEV grid on which both tasks live.
+* `Frame` and `Maps` -- what the data pipeline hands the model and what the
+  model returns, as `abstract_dataloader` dataclasses (pytrees, so that
+  batches collate and move between devices as a whole).
 * Targets -- `encode_detections` (PIXOR-style heatmap + offsets) and
   `freespace_mask` (free space up to the first obstacle along each azimuth).
-* Losses -- focal + smooth-L1 for detection and Jaccard for segmentation,
-  summed over the supervised chirp prefixes (paper Sec. 3.3.1 and 4).
-* Decoding and metrics -- `decode_detections`, `DetectionMeter`,
-  `SegmentationMeter`.
+* `RavenObjective` -- the multi-prefix loss (paper Sec. 3.3.1 and 4) as an
+  `abstract_dataloader` objective: focal + smooth-L1 for detection and
+  Jaccard for segmentation, summed over the supervised chirp prefixes.
+* Decoding and whole-split scores -- `decode_detections`, `DetectionMeter`,
+  `SegmentationMeter`, and the `constant_mask` baseline.
 
 Encoding, loss terms and the detection scores follow the RADIal protocol [1]
 that the paper adopts; the departures are listed in the docstrings and the
-README.
+README. `nrdk.metrics` has a focal loss and a mean IoU, but not in these
+forms: its focal loss is a mean over the map with a clipped focusing term, and
+its mean IoU averages over classes, where RADIal sums the focal loss over the
+map and scores the IoU of the free class alone.
 
 [1] Rebut et al., "Raw High-Definition Radar for Multi-Task Learning", CVPR
     2022 (https://github.com/valeoai/RADIal).
 """
 
-from dataclasses import dataclass
+import dataclasses
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import numpy as np
+import optree
 import torch
 import torch.nn.functional as F
+from abstract_dataloader.ext.objective import Objective, VisualizationConfig
+from abstract_dataloader.ext.types import ArrayLike, dataclass
+from jaxtyping import Float, Int16, Integer
+from nrdk.vis import tile_images
+from optree.dataclasses import field
 from torch import Tensor
 
 
-@dataclass(frozen=True)
+def _tuples(obj: Any) -> None:
+    """Turn the list fields of a frozen dataclass into tuples (configs give lists)."""
+    for f in dataclasses.fields(obj):
+        value = getattr(obj, f.name)
+        if isinstance(value, Sequence) and not isinstance(value, str):
+            object.__setattr__(obj, f.name, tuple(value))
+
+
+@dataclasses.dataclass(frozen=True)
 class PolarGrid:
     """Radar-centred polar BEV grid.
 
@@ -51,14 +74,11 @@ class PolarGrid:
     det_radius: tuple[int, int] = (1, 1)
 
     def __post_init__(self) -> None:
+        _tuples(self)
         if self.det_shape[1] != self.seg_shape[1]:
             raise ValueError("detection and segmentation maps must share their azimuth bins")
         if min(self.det_radius) < 1:
             raise ValueError("det_radius must be at least one cell on each axis")
-
-    @classmethod
-    def from_dict(cls, values: dict) -> "PolarGrid":
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
 
     def cell(self, shape: tuple[int, int]) -> tuple[float, float]:
         """Cell size ``(metres, degrees)`` of a map with this shape."""
@@ -81,6 +101,76 @@ def polar_to_xy(ranges: np.ndarray, azimuths: np.ndarray) -> np.ndarray:
     """Polar (metres, degrees) to Cartesian ``(..., 2)`` as (forward, left)."""
     theta = np.radians(azimuths)
     return np.stack([ranges * np.cos(theta), ranges * np.sin(theta)], axis=-1)
+
+
+# ---------------------------------------------------------------------- data types
+
+
+@dataclass
+class Frame[TArray: ArrayLike]:
+    """Radar frames with their targets: a batch, or one frame with a batch axis of one.
+
+    Attributes:
+        iq: raw I/Q ``(batch, chirps, rx, samples, 2)``; the receive channels
+            are the TX-RX virtual channels, TX-major.
+        background: the recording's static signal ``(batch, rx, samples, 2)``,
+            subtracted from every chirp (zeros without background removal;
+            see `raven.data.RadarStream.background`).
+        det: detection target ``(batch, 3, H', W')`` (`encode_detections`).
+        boundary: range of the first obstacle per azimuth bin ``(batch, W)``
+            in metres (`freespace_mask`).
+        objects: object centres ``(batch, max_objects, 2)`` as (range,
+            azimuth), zero-padded beyond `n_objects`.
+        n_objects: number of objects of each frame.
+        trace: index of the frame's trace in its dataset.
+        frame: row of the frame in its trace's label file.
+    """
+
+    iq: Int16[TArray, "batch chirps rx samples 2"]
+    background: Float[TArray, "batch rx samples 2"]
+    det: Float[TArray, "batch 3 h1 w1"]
+    boundary: Float[TArray, "batch w2"]
+    objects: Float[TArray, "batch max_objects 2"]
+    n_objects: Integer[TArray, "batch"]
+    trace: Integer[TArray, "batch"]
+    frame: Integer[TArray, "batch"]
+
+    def to(self, device: torch.device | str) -> "Frame":
+        """Move to `device` (what Lightning calls to move a batch)."""
+        return optree.tree_map(lambda x: x.to(device, non_blocking=True), self)
+
+    def pin_memory(self) -> "Frame":
+        """Pin to page-locked memory (what a `DataLoader` calls with ``pin_memory``)."""
+        return optree.tree_map(lambda x: x.pin_memory(), self)
+
+    def __getitem__(self, index: int | slice | Tensor) -> "Frame":
+        """The frames at `index` along the batch axis."""
+        return optree.tree_map(lambda x: x[index], self)
+
+    def labelled(self, i: int) -> np.ndarray:
+        """Object centres ``(n, 2)`` of frame `i`."""
+        return self.objects[i, : int(self.n_objects[i])].cpu().numpy()
+
+
+@dataclass
+class Maps[TArray: ArrayLike]:
+    """Task maps decoded from one or more chirp prefixes of each frame.
+
+    Attributes:
+        det: ``(batch, prefix, 3, H', W')``: classification logit, then the
+            range and azimuth offsets (`encode_detections`).
+        seg: ``(batch, prefix, H'', W'')``: free-space logit.
+        prefixes: prefix lengths in chirps, in the order of the prefix axis.
+    """
+
+    det: Float[TArray, "batch prefix 3 h1 w1"]
+    seg: Float[TArray, "batch prefix h2 w2"]
+    prefixes: tuple[int, ...] = field(pytree_node=False)
+
+    def at(self, length: int) -> tuple[TArray, TArray]:
+        """The detection and segmentation maps decoded from `length` chirps."""
+        i = self.prefixes.index(length)
+        return self.det[:, i], self.seg[:, i]
 
 
 # ---------------------------------------------------------------------- targets
@@ -137,13 +227,13 @@ def freespace_mask(boundary: Tensor, grid: PolarGrid) -> Tensor:
         grid: the BEV grid.
 
     Returns:
-        ``(batch, 1, H'', W'')`` float mask.
+        ``(batch, H'', W'')`` float mask.
     """
     ranges = torch.as_tensor(grid.centers(grid.seg_shape)[0], device=boundary.device)
-    return (ranges[None, :, None] < boundary[:, None, :]).unsqueeze(1).to(torch.float32)
+    return (ranges[None, :, None] < boundary[:, None, :]).to(torch.float32)
 
 
-# ---------------------------------------------------------------------- losses
+# ---------------------------------------------------------------------- objective
 
 
 def focal_loss(logit: Tensor, target: Tensor, gamma: float = 2.0) -> Tensor:
@@ -152,69 +242,89 @@ def focal_loss(logit: Tensor, target: Tensor, gamma: float = 2.0) -> Tensor:
     return -((1.0 - log_pt.exp()) ** gamma) * log_pt
 
 
-def detection_loss(pred: Tensor, target: Tensor) -> tuple[Tensor, Tensor]:
-    """Classification and regression terms of the detection loss.
-
-    Args:
-        pred: ``(batch, 3, H', W')`` logit and offsets.
-        target: ``(batch, 3, H', W')`` from `encode_detections`.
-
-    Returns:
-        The focal loss summed over each map and averaged over the batch, and
-        the smooth-L1 loss over the positive cells divided by their number.
-    """
-    positive = target[:, :1]
-    classification = focal_loss(pred[:, 0], target[:, 0]).sum(dim=(1, 2)).mean()
-    regression = F.smooth_l1_loss(pred[:, 1:] * positive, target[:, 1:], reduction="sum")
-    return classification, regression / positive.sum().clamp(min=1.0)
-
-
 def jaccard_loss(logit: Tensor, target: Tensor, eps: float = 1.0) -> Tensor:
-    """Soft Jaccard (IoU) loss, computed per map and averaged over the batch."""
-    prob = torch.sigmoid(logit)
-    intersection = (prob * target).sum(dim=(1, 2, 3))
-    union = prob.sum(dim=(1, 2, 3)) + target.sum(dim=(1, 2, 3)) - intersection
-    return (1.0 - (intersection + eps) / (union + eps)).mean()
+    """Soft Jaccard (IoU) loss of each map, ``(batch,)``."""
+    prob, target = torch.sigmoid(logit).flatten(1), target.flatten(1)
+    intersection = (prob * target).sum(dim=1)
+    union = prob.sum(dim=1) + target.sum(dim=1) - intersection
+    return 1.0 - (intersection + eps) / (union + eps)
 
 
-def raven_loss(
-    outputs: dict[int, dict[str, Tensor]],
-    det_target: Tensor,
-    seg_target: Tensor,
-    weights: tuple[float, float, float] = (1.0, 100.0, 100.0),
-) -> tuple[Tensor, dict[str, float]]:
+class RavenObjective(Objective[Tensor, Frame[Tensor], Maps[Tensor]]):
     """Multi-prefix deep-supervision objective (paper Sec. 3.3.1).
 
     Every prefix is supervised against the same targets::
 
-        L = sum_L [ l_det(Det^(L), Det*) + l_seg(Seg^(L), Seg*) ]
+        L = sum_L [ w_cls l_focal(Det^(L)) + w_reg l_smoothL1(Det^(L)) + w_seg l_jaccard(Seg^(L)) ]
+
+    As in RADIal, the focal loss is summed over each map and the smooth-L1
+    loss over the positive cells is divided by the number of positive cells
+    *in the batch*. The returned per-frame loss scales each frame's
+    regression sum so that its mean over the batch is that quotient.
+
+    Metrics: the loss terms ``cls/L``, ``reg/L`` and ``seg/L`` of each prefix
+    length ``L``. The scores of a whole split are `TaskMeters`.
+
+    Visualizations: free space and objectness, target above prediction, from
+    the full frame.
 
     Args:
-        outputs: model outputs per prefix length, from `Raven.forward`.
-        det_target: ``(batch, 3, H', W')``.
-        seg_target: ``(batch, 1, H'', W'')``.
+        grid: the BEV grid.
         weights: weights of the classification, regression and segmentation
-            terms.
-
-    Returns:
-        The scalar loss and its per-prefix components for logging.
+            terms (RADIal: 1, 100, 100).
+        gamma: focusing parameter of the focal loss.
+        vis_config: layout of the in-training images (`VisualizationConfig`).
     """
-    total = det_target.new_zeros(())
-    log = {}
-    for length, maps in outputs.items():
-        classification, regression = detection_loss(maps["det"], det_target)
-        segmentation = jaccard_loss(maps["seg"], seg_target)
-        total = (
-            total
-            + weights[0] * classification
-            + weights[1] * regression
-            + weights[2] * segmentation
-        )
-        log[f"cls/{length}"] = classification.item()
-        log[f"reg/{length}"] = regression.item()
-        log[f"seg/{length}"] = segmentation.item()
-    log["total"] = total.item()
-    return total, log
+
+    def __init__(
+        self,
+        grid: PolarGrid,
+        weights: Sequence[float] = (1.0, 100.0, 100.0),
+        gamma: float = 2.0,
+        vis_config: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.grid, self.weights, self.gamma = grid, tuple(weights), gamma
+        self.vis_config = VisualizationConfig(**(vis_config or {}))
+
+    def __call__(
+        self, y_true: Frame[Tensor], y_pred: Maps[Tensor], train: bool = True
+    ) -> tuple[Float[Tensor, "batch"], dict[str, Float[Tensor, "batch"]]]:
+        seg_target = freespace_mask(y_true.boundary, self.grid)
+        positive = y_true.det[:, :1]
+        per_positive = len(positive) / positive.sum().clamp(min=1.0)
+        loss, metrics = 0.0, {}
+        for length in y_pred.prefixes:
+            det, seg = y_pred.at(length)
+            regression = F.smooth_l1_loss(
+                det[:, 1:] * positive, y_true.det[:, 1:], reduction="none"
+            )
+            terms = {
+                "cls": focal_loss(det[:, 0], y_true.det[:, 0], self.gamma).sum(dim=(1, 2)),
+                "reg": regression.sum(dim=(1, 2, 3)) * per_positive,
+                "seg": jaccard_loss(seg, seg_target),
+            }
+            loss = loss + sum(w * t for w, t in zip(self.weights, terms.values(), strict=True))
+            metrics |= {f"{name}/{length}": term.detach() for name, term in terms.items()}
+        if train and not torch.isfinite(loss).all():
+            raise FloatingPointError(f"non-finite loss: {loss}")
+        return loss, metrics
+
+    def visualizations(self, y_true: Frame[Tensor], y_pred: Maps[Tensor]) -> dict[str, np.ndarray]:
+        """Free space and objectness of the full frame, range axis upwards."""
+        det, seg = y_pred.at(y_pred.prefixes[-1])
+        size = (self.vis_config.height, self.vis_config.width)
+
+        def image(x: Tensor) -> Tensor:
+            return F.interpolate(x.flip(1)[:, None].float(), size=size, mode="nearest")[:, 0]
+
+        tile = dict(cols=self.vis_config.cols, cmap="viridis")
+        seg_target = freespace_mask(y_true.boundary, self.grid)
+        return {
+            "freespace": tile_images(image(seg_target), image(torch.sigmoid(seg)), **tile),
+            "objectness": tile_images(
+                image(y_true.det[:, 0]), image(torch.sigmoid(det[:, 0])), **tile
+            ),
+        }
 
 
 # ---------------------------------------------------------------------- decoding
@@ -276,11 +386,11 @@ def decode_detections(
     return results
 
 
-# ---------------------------------------------------------------------- metrics
+# ---------------------------------------------------------------------- scores
 
 
 class SegmentationMeter:
-    """Free-space IoU.
+    """Free-space IoU over a split.
 
     ``miou`` is the mean of the per-frame IoU, the quantity RADIal reports;
     ``iou_global`` pools intersections and unions over all frames.
@@ -293,11 +403,10 @@ class SegmentationMeter:
 
     @torch.no_grad()
     def update(self, logit: Tensor, target: Tensor) -> None:
-        """Add a batch of logits and binary targets, ``(batch, 1, H'', W'')``."""
-        pred = logit > 0
-        target = target > 0.5
-        intersection = (pred & target).sum(dim=(1, 2, 3)).double()
-        union = (pred | target).sum(dim=(1, 2, 3)).double()
+        """Add a batch of logits and binary targets of the same shape ``(batch, ...)``."""
+        pred, target = (logit > 0).flatten(1), (target > 0.5).flatten(1)
+        intersection = (pred & target).sum(dim=1).double()
+        union = (pred | target).sum(dim=1).double()
         self.intersection += intersection.sum().item()
         self.union += union.sum().item()
         # A frame with nothing free and nothing predicted has no defined IoU.
@@ -311,7 +420,7 @@ class SegmentationMeter:
 
 
 class DetectionMeter:
-    """Detection scores in the RADIal protocol.
+    """Detection scores over a split, in the RADIal protocol.
 
     For each confidence threshold in `thresholds`, the detections scoring at
     least that much are matched to the ground truth, giving a precision and a
@@ -415,3 +524,59 @@ class DetectionMeter:
             "precision": [float(p) for p in precision],
             "recall": [float(r) for r in recall],
         }
+
+
+class TaskMeters:
+    """`SegmentationMeter` and `DetectionMeter` of one set of predictions.
+
+    Args:
+        grid: the BEV grid.
+        min_score, nms_distance: detection decoding (`decode_detections`).
+        match_distance: detection matching (`DetectionMeter`).
+    """
+
+    def __init__(
+        self, grid: PolarGrid, min_score: float, nms_distance: float, match_distance: float
+    ) -> None:
+        self.grid, self.min_score, self.nms_distance = grid, min_score, nms_distance
+        self.seg, self.det = SegmentationMeter(), DetectionMeter(match_distance)
+        self.frames = 0
+
+    def update(self, det: Tensor, seg: Tensor, frames: Frame[Tensor]) -> list[np.ndarray]:
+        """Add a batch of maps ``(batch, 3, H', W')`` and ``(batch, H'', W'')``
+        of `frames`; returns the decoded detections."""
+        self.frames += len(det)
+        self.seg.update(seg, freespace_mask(frames.boundary, self.grid))
+        found = decode_detections(det, self.grid, self.min_score, self.nms_distance)
+        for i, detections in enumerate(found):
+            self.det.update(detections, frames.labelled(i))
+        return found
+
+    def compute(self) -> dict[str, dict]:
+        return {"seg": self.seg.compute(), "det": self.det.compute()}
+
+
+def constant_mask(boundaries: np.ndarray, grid: PolarGrid, chunk: int = 256) -> Tensor:
+    """The free-space prediction that ignores the radar.
+
+    It is the same for every frame: the cells that are free in most of the
+    frames whose `boundaries` ``(n, W)`` are given (training data). A model
+    has to beat it to show that it reads its input at all, which absolute
+    scores do not tell.
+
+    Returns:
+        Logits ``(1, H'', W'')``, positive where the cell is predicted free.
+    """
+    free = torch.zeros(1, *grid.seg_shape, dtype=torch.float64)
+    for boundary in torch.from_numpy(boundaries).split(chunk):
+        free += freespace_mask(boundary, grid).sum(dim=0)
+    return torch.where(free > len(boundaries) / 2, 1.0, -1.0)
+
+
+def score_mask(mask: Tensor, boundaries: np.ndarray, grid: PolarGrid, chunk: int = 256) -> dict:
+    """Free-space scores (`SegmentationMeter`) of one mask predicted for every frame."""
+    meter = SegmentationMeter()
+    for boundary in torch.from_numpy(boundaries).split(chunk):
+        target = freespace_mask(boundary, grid)
+        meter.update(mask.expand_as(target), target)
+    return meter.compute()

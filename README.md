@@ -25,16 +25,16 @@ comparable** with the paper's tables.
 | --- | --- |
 | `raven/ssm.py` | Mamba block in pure PyTorch, with grouped (per-channel) parameters and streaming state |
 | `raven/model.py` | The five RAVEN stages, input scaling and initialisation, prefix decoding, early exit, parameter/MAC accounting |
-| `raven/tasks.py` | BEV grid, target encoding, losses, detection decoding, metrics |
-| `raven/data.py` | Tartan\* radar frames and their static background, label generation, training dataset |
-| `raven/engine.py` | Experiment configuration, data loaders, evaluation loop, constant-mask baseline |
+| `raven/tasks.py` | BEV grid, the `Frame` and `Maps` data types, target encoding, the training objective, detection decoding, metrics |
+| `raven/data.py` | Tartan\* radar frames and their static background, label generation, the dataset of each split |
+| `raven/run.py` | Optimiser schedule, the Lightning module, loading a run for evaluation |
 | `prepare_labels.py`, `train.py`, `evaluate.py` | The three pipeline steps |
 | `diagnose.py` | Where azimuth is lost: localisation at the labels against a classical FFT map, and probes of the model's features |
-| `configs/tartanstar.yaml` | Every setting of the experiment |
+| `configs/default.yaml` | Every setting of the experiment (Hydra) |
 | `configs/tartanstar_splits.yaml` | Official Tartan\* train/test split (copied from the SDK) |
 | `slurm/*.sbatch` | One job script per pipeline step, and `sweep.sbatch` for the 50 k-iteration comparison runs |
 | `tests/` | Unit tests (synthetic) and dataset integration tests |
-| `third_party/` | Git submodules of the radarML infrastructure, each pinned to a release: [`nrdk`](https://github.com/RadarML/nrdk) v0.4.1, [`red-rover`](https://github.com/RadarML/red-rover) v0.3.5, [`abstract-dataloader`](https://github.com/RadarML/abstract-dataloader) v0.5.0. Not used by the code yet, and not part of the uv environment |
+| `third_party/` | Git submodules of the radarML infrastructure, each pinned to a release: [`nrdk`](https://github.com/RadarML/nrdk) v0.4.1, [`abstract-dataloader`](https://github.com/RadarML/abstract-dataloader) v0.5.0 (both installed from here), [`red-rover`](https://github.com/RadarML/red-rover) v0.3.5 (not used; see [Infrastructure](#infrastructure)) |
 
 ## Running
 
@@ -49,9 +49,9 @@ uv run pytest                 # dataset tests are skipped where Tartan* is not m
 
 mkdir -p /data0/projects/open-raven/logs
 sbatch slurm/labels.sbatch                # 1. targets  -> /data0/projects/open-raven/labels
-sbatch slurm/train.sbatch baseline        # 2. training -> /data0/projects/open-raven/runs/baseline
-sbatch slurm/evaluate.sbatch baseline     # 3. test-split scores, cost, example figures
-uv run diagnose.py --run /data0/projects/open-raven/runs/baseline   # 4. azimuth diagnostics (CPU, ~15 min)
+sbatch slurm/train.sbatch baseline        # 2. training -> /data0/projects/open-raven/results/raven/baseline
+sbatch slurm/evaluate.sbatch /data0/projects/open-raven/results/raven/baseline   # 3. test scores, cost, figures
+uv run diagnose.py /data0/projects/open-raven/results/raven/baseline   # 4. azimuth diagnostics (CPU, ~15 min)
 
 sbatch --array=0-4%8 slurm/sweep.sbatch   # seeds and ablations, 50 k iterations each
 sbatch --array=5-7%8 slurm/sweep.sbatch   # the two Tartan*-specific variants and their combination
@@ -61,10 +61,55 @@ Submit from the repository root. Each job script is a thin wrapper around one
 command (`uv run prepare_labels.py`, `uv run train.py`, `uv run evaluate.py`)
 with its resources stated explicitly. Code and environment live in the home
 directory and only artifacts go to `/data0/projects/open-raven`, as the cluster
-requires. Any setting can be overridden on the command line, e.g.
-`uv run train.py ... --set train.iterations=1000 data.train_stride=4`. The
-scripts use a GPU only when `CUDA_VISIBLE_DEVICES` grants one (as Slurm does);
-started by hand on a shared node they stay on the CPU.
+requires. Any setting can be overridden on the command line in Hydra's syntax,
+e.g. `uv run train.py meta.version=short meta.steps=1000 data.train_stride=4`
+(or `sbatch slurm/train.sbatch short meta.steps=1000`). The scripts use a GPU
+only when `CUDA_VISIBLE_DEVICES` grants one (as Slurm does); started by hand on
+a shared node they stay on the CPU.
+
+A run of `train.py` is a directory in the layout of `nrdk.framework.Result`:
+the composed configuration (`.hydra/`), TensorBoard logs (`tensorboard
+--logdir /data0/projects/open-raven/results`), `checkpoints/` (the best by
+`score/val`, the latest, and `last.ckpt`) and `checkpoints.yaml`.
+`evaluate.py` and `diagnose.py` write to its `eval/`. The runs reported below
+were trained with the scripts that preceded the NRDK (commit `94787cf`) and
+live in `/data0/projects/open-raven/runs/<name>` (`config.yaml`, `log.jsonl`,
+`best.pt`); `evaluate.py` and `diagnose.py` load them as they are
+(`raven.run.legacy`).
+
+## Infrastructure
+
+The code is built on the radarML infrastructure, as submodules in
+`third_party/`:
+
+* **[abstract-dataloader](https://github.com/RadarML/abstract-dataloader)** --
+  a split is an `abstract.Dataset` of traces, each a `tartanstar.Trace` (the
+  Tartan\* SDK implements the same interfaces) that pairs the SDK's radar
+  sensor with `raven.data.Labels`, a sensor over the trace's label file,
+  synchronised by each frame's first chirp loop. `raven.data.ToFrame` (sample
+  transform) and `Collate` turn samples into batches of
+  `raven.tasks.Frame`; `ADLDataModule` serves the splits; `RavenObjective`
+  follows the `Objective` protocol (a loss and metrics per frame).
+* **[nrdk](https://github.com/RadarML/nrdk)** -- training is the NRDK's
+  Lightning module (`raven.run.RavenModule` adds whole-split validation scores),
+  configured by Hydra in the NRDK's conventions, with its TensorBoard logger,
+  results layout, guard against overwriting a run, and image tiling.
+* **[red-rover](https://github.com/RadarML/red-rover)** is not used.
+  Its `roverd` reads datasets in the rover format, and Tartan\* has its own
+  format and SDK. Its timestamp tools do not cover what the Tartan\* radar
+  needs either: `reconstruct_clock` recovers the acquisition clock of a
+  stream that loses chirp loops without marking them (see
+  [Tasks](#tasks-on-tartan)). The submodule stays pinned for reference.
+
+The refactor onto this infrastructure was checked against the code before it
+(commit `94787cf`) on CPU: identical initial weights for a given seed,
+identical calibration, the same training and validation frames and the same
+samples (radar, background, targets), the same constant-mask score, identical
+maps of the baseline checkpoint, the same loss (to float32 rounding), and the
+same evaluation scores at every prefix, under both early exits and per scene
+category. Differences: validation logs to TensorBoard instead of
+`log.jsonl`, and the SDK's radar sensor keeps each trace's chirp-loop
+timestamps in memory, about 4.4 GB for the training split.
 
 ## The model
 
@@ -212,7 +257,7 @@ Two options, both off in the configuration, address what the
 Tartan\* is a handheld rig: a TI AWR1843AOP radar (3 TX × 4 RX, TDM, 77 GHz,
 512 samples per chirp), an Ouster OS-Dome lidar, stereo cameras, and derived
 products including a lidar-visual-inertial trajectory and camera panoptic
-segmentation. `configs/tartanstar.yaml` holds every number below.
+segmentation. `configs/default.yaml` holds every number below.
 
 **Frame.** The radar records a continuous stream of chirp loops (one chirp per
 TX every 0.625 ms). A frame is 256 consecutive loops (160 ms) centred on a
@@ -313,7 +358,7 @@ Limitations worth keeping in mind:
 | Initialisation | N(0, 1) mixer embeddings; otherwise not stated | the same, He initialisation for the token layers, and one data-dependent rescaling ([details](#input-conditioning-and-initialisation)) |
 | Gradient clipping | not stated | global norm 1000, a safety net only |
 
-Set `train.warmup=0 train.lr_final=1e-4` for a constant rate.
+Set `optimizer.warmup=0 optimizer.lr_final=1e-4` for a constant rate.
 
 ## Evaluation
 
@@ -324,7 +369,8 @@ rule, and per scene category, and reports parameters, MACs and GPU latency.
   Next to it stands the mIoU of a *constant mask*: the cells that are free in
   most training frames, predicted for every frame. A free-space score only
   means something relative to it, since a model that ignores the radar can
-  reach it. `train.py` logs the same reference for the validation split.
+  reach it. `train.py` logs the same reference for the validation split
+  (`constant_mask/val`).
 * **Detection:** RADIal's protocol — precision and recall averaged over
   confidence thresholds 0.1 … 0.9 (mAP, mAR), their harmonic mean (F1), and
   mean absolute range and azimuth error of matched detections — with two

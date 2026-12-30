@@ -1,9 +1,9 @@
 """Where is object azimuth lost? Diagnostics of a trained RAVEN on validation frames.
 
-    uv run diagnose.py --run /data0/projects/open-raven/runs/baseline
+    uv run diagnose.py /data0/projects/open-raven/runs/baseline
 
 Two measurements on validation frames with labelled objects, written to
-``<run>/diagnostics_val.json`` and printed:
+``<run>/eval/diagnostics_val.json`` and printed:
 
 1. **Localisation at the labels.** For every labelled object, the strongest
    cell of a map within 0.3 m of the object's range gives an azimuth, and the
@@ -23,16 +23,17 @@ Two measurements on validation frames with labelled objects, written to
    R^2 <= 0 means a feature predicts no better than the mean.
 """
 
-import argparse
 import json
 import os
 
+import hydra
 import numpy as np
 import torch
+import tyro
 import xwr.rsp.numpy
+from torch.utils.data import Subset
 
-from raven.engine import Experiment, loader, pick_device, prepare
-from raven.model import Raven
+from raven.run import accelerator, load
 
 N_AZIMUTH = 64  # angle FFT size
 RANGE_WINDOW = 0.3  # m: cells this close to an object's range count as "at its range"
@@ -106,27 +107,27 @@ def probe(features: np.ndarray, target: np.ndarray, groups: np.ndarray, method: 
 
 
 @torch.no_grad()
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument("--run", required=True, help="run directory")
-    parser.add_argument("--checkpoint", default="best.pt")
-    parser.add_argument("--frames", type=int, default=800, help="validation frames with objects")
-    parser.add_argument("--stride", type=int, default=8, help="validation frame stride")
-    args = parser.parse_args()
+def main(path: str, /, frames: int = 800, stride: int = 8) -> None:
+    """Diagnose the best checkpoint of a run.
 
-    experiment = Experiment.load(os.path.join(args.run, "config.yaml"))
-    grid, device = experiment.grid, pick_device()
-    checkpoint = torch.load(os.path.join(args.run, args.checkpoint), map_location="cpu")
-    model = Raven(experiment.model).to(device).eval()
-    model.load_state_dict(checkpoint["model"])
+    Args:
+        path: run directory (see `raven.run.load`).
+        frames: validation frames with objects to use.
+        stride: keep every `stride`-th labelled validation frame.
+    """
+    cfg, module, datamodule, weights = load(path)
+    device = torch.device(accelerator())
+    model, grid = module.model.to(device), module.objective.grid
+    step = torch.load(weights, map_location="cpu", weights_only=True)
+    step = step.get("global_step", step.get("step"))
 
-    frames = experiment.dataset(experiment.splits["val"], args.stride)
-    with_objects = [i for i in range(len(frames)) if len(frames.objects(i))]
+    factory = hydra.utils.instantiate(cfg.datamodule.dataset.val, _convert_="all")
+    dataset = factory(stride=stride, samples=None)
+    counts = [len(t["labels"].objects(i)) for t in dataset.traces for i in t.indices["labels"]]
+    with_objects = np.flatnonzero(counts)
     rng = np.random.default_rng(1)
-    pick = sorted(rng.choice(with_objects, min(args.frames, len(with_objects)), replace=False))
-    batches = loader(torch.utils.data.Subset(frames, pick), 4, 4)
+    pick = sorted(rng.choice(with_objects, min(frames, len(with_objects)), replace=False))
+    batches = datamodule.dataloader(Subset(dataset, pick), mode="test")
 
     det_ranges, det_azimuths = grid.centers(grid.det_shape)
     fft_ranges = (np.arange(512) + 0.5) * grid.range_max / 512
@@ -141,15 +142,15 @@ def main() -> None:
         "latent (mean)": [],
         "latent (last)": [],
     }
-    position = 0  # frames are loaded in the order of `pick`
     for batch in batches:
-        b = prepare(batch, grid, device)
-        features = model.channel_encoder(model.front(b["x"]))
+        batch = batch.to(device)
+        x = model.inputs(batch)
+        features = model.channel_encoder(model.front(x))
         latents = model.chirp_encoder(model.mixer(features))
-        score = torch.sigmoid(model.decode(latents)[latents.shape[1]]["det"][:, 0]).cpu().numpy()
-        power = fft_power(b["x"].cpu().numpy())
+        score = torch.sigmoid(model.decode(latents).det[:, -1, 0]).cpu().numpy()
+        power = fft_power(x.cpu().numpy())
         for k in range(len(score)):
-            labelled = b["objects"][k, : b["n_objects"][k]].cpu().numpy()
+            labelled = batch.labelled(k)
             for obj in labelled:
                 objects.append(obj)
                 found["model"].append(
@@ -163,16 +164,15 @@ def main() -> None:
                     )
             if len(labelled) == 1:
                 single["target"].append(labelled[0])
-                single["trace"].append(frames.index[pick[position], 0])
+                single["trace"].append(int(batch.trace[k]))
                 single["receiver features"].append(features[k].mean(0).flatten().cpu().numpy())
                 single["latent (mean)"].append(latents[k].mean(0).cpu().numpy())
                 single["latent (last)"].append(latents[k, -1].cpu().numpy())
-            position += 1
 
     truth = np.array(objects)
     result = {
-        "checkpoint": args.checkpoint,
-        "step": int(checkpoint["step"]),
+        "weights": weights,
+        "step": step,
         "frames": len(pick),
         "objects": len(truth),
         "single_object_frames": len(single["target"]),
@@ -190,7 +190,8 @@ def main() -> None:
         x = np.array(single[name])
         result["probes"][name] = {m: probe(x, target, traces, m) for m in ("ridge", "knn")}
 
-    with open(os.path.join(args.run, "diagnostics_val.json"), "w") as f:
+    os.makedirs(os.path.join(path, "eval"), exist_ok=True)
+    with open(os.path.join(path, "eval", "diagnostics_val.json"), "w") as f:
         json.dump(result, f, indent=1)
     print(f"{len(pick)} validation frames, {len(truth)} objects (checkpoint step {result['step']})")
     for name, scores in result["localisation"].items():
@@ -212,4 +213,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    tyro.cli(main)

@@ -14,7 +14,8 @@ in five stages (paper Sec. 3.2):
 
 `Raven` ties the stages together and implements the sub-frame decision
 framework (paper Sec. 3.3): decoding from chirp prefixes for multi-prefix
-supervision, and the latent-novelty early-exit rule.
+supervision, and the latent-novelty early-exit rule. As an NRDK model it takes
+a batch of `raven.tasks.Frame` and returns `raven.tasks.Maps`.
 
 Everything up to and including the chirp encoder is causal along the chirp
 axis: the latent of chirp ``k`` depends on chirps ``1..k`` only. That property
@@ -22,7 +23,6 @@ is what lets a prefix of the latents be decoded as if the frame had ended
 there, and it is asserted in `tests/test_raven.py`.
 """
 
-import dataclasses
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -31,6 +31,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .ssm import Mamba, MambaState
+from .tasks import Frame, Maps, _tuples
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,7 @@ class RavenConfig:
     front_end: str = "channels"
 
     def __post_init__(self) -> None:
+        _tuples(self)
         if self.input_norm not in ("chirp", "global"):
             raise ValueError(f"unknown input_norm {self.input_norm!r}")
         if self.front_end not in ("channels", "beams"):
@@ -115,14 +117,6 @@ class RavenConfig:
             raise ValueError("prefixes must be strictly increasing and end at n_chirps")
         if self.n_chirps % self.exit_block:
             raise ValueError("n_chirps must be a multiple of exit_block")
-
-    @classmethod
-    def from_dict(cls, values: dict) -> "RavenConfig":
-        """Build from a YAML mapping (lists become tuples)."""
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
-
-    def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
 
     def _ssm(self) -> dict:
         return dict(d_state=self.d_state, d_conv=self.d_conv, expand=self.expand)
@@ -388,22 +382,21 @@ class GridDecoder(nn.Module):
 class Raven(nn.Module):
     """RAVEN encoder with detection and free-space decoders.
 
-    Outputs are raw maps:
-
-    * ``det``: ``(batch, 3, H', W')`` -- classification logit, then the two
-      regression channels (range and azimuth offsets, see `raven.tasks`).
-    * ``seg``: ``(batch, 1, H'', W'')`` -- free-space logit.
+    Outputs are raw maps (`raven.tasks.Maps`): a detection map of a
+    classification logit and two regression channels (range and azimuth
+    offsets, see `raven.tasks.encode_detections`), and a free-space logit.
 
     Args:
-        cfg: architecture hyper-parameters.
+        cfg: architecture hyper-parameters; or, instead, its fields as
+            keyword arguments (how the Hydra configuration builds the model).
         det_prior: initial foreground probability of the detection logit; the
             bias is set so that an untrained model predicts this everywhere,
             which keeps the focal loss well-behaved at the start of training.
     """
 
-    def __init__(self, cfg: RavenConfig, det_prior: float = 0.01) -> None:
+    def __init__(self, cfg: RavenConfig | None = None, det_prior: float = 0.01, **config) -> None:
         super().__init__()
-        self.cfg = cfg
+        self.cfg = cfg = RavenConfig(**config) if cfg is None else cfg
         # Per-receiver RMS of the raw samples, used by the "global" input norm.
         self.register_buffer("input_scale", torch.ones(cfg.n_rx, 1, 1))
         self.beamformer = Beamformer(cfg) if cfg.front_end == "beams" else None
@@ -416,6 +409,12 @@ class Raven(nn.Module):
             self.det_decoder.head.bias[0] = torch.logit(torch.tensor(det_prior))
 
     # ------------------------------------------------------------------ scale
+
+    @staticmethod
+    def inputs(frame: Frame[Tensor]) -> Tensor:
+        """Model input of a batch: the raw samples as float, with each
+        recording's static background removed."""
+        return frame.iq.float() - frame.background.unsqueeze(1)
 
     def condition(self, x: Tensor) -> Tensor:
         """Scale raw samples ``(batch, chirps, n_rx, samples, 2)`` to unit RMS.
@@ -509,9 +508,7 @@ class Raven(nn.Module):
 
     # ------------------------------------------------------------------ decoders
 
-    def decode(
-        self, z: Tensor, prefixes: Sequence[int] | None = None
-    ) -> dict[int, dict[str, Tensor]]:
+    def decode(self, z: Tensor, prefixes: Sequence[int] | None = None) -> Maps[Tensor]:
         """Decode the task maps from chirp prefixes of the latents.
 
         Every prefix goes through the same projection and decoders (paper
@@ -522,23 +519,24 @@ class Raven(nn.Module):
             prefixes: prefix lengths ``L``; ``None`` decodes all of `z`.
 
         Returns:
-            ``{L: {"det": ..., "seg": ...}}`` decoded from ``z[:, :L]``.
+            The maps decoded from ``z[:, :L]`` for every ``L``.
         """
-        prefixes = [z.shape[1]] if prefixes is None else list(prefixes)
+        prefixes = (z.shape[1],) if prefixes is None else tuple(prefixes)
         if max(prefixes) > z.shape[1]:
             raise ValueError(f"prefix {max(prefixes)} exceeds the {z.shape[1]} available chirps")
-        maps = {}
-        for name, decoder in (("det", self.det_decoder), ("seg", self.seg_decoder)):
+        maps = []
+        for decoder in (self.det_decoder, self.seg_decoder):
             pooled = torch.cat([decoder.pool(z[:, :n]) for n in prefixes])
-            maps[name] = decoder(pooled).chunk(len(prefixes))
-        return {n: {k: v[i] for k, v in maps.items()} for i, n in enumerate(prefixes)}
+            decoded = decoder(pooled).unflatten(0, (len(prefixes), len(z)))  # prefix, batch, ...
+            maps.append(decoded.transpose(0, 1))
+        det, seg = maps
+        return Maps(det=det, seg=seg[:, :, 0], prefixes=prefixes)
 
-    def forward(
-        self, x: Tensor, prefixes: Sequence[int] | None = None
-    ) -> dict[int, dict[str, Tensor]]:
-        """Encode a frame and decode it from each prefix in `prefixes`
-        (default: the training prefixes of the configuration)."""
-        return self.decode(self.encode(x), self.cfg.prefixes if prefixes is None else prefixes)
+    def forward(self, frame: Frame[Tensor], prefixes: Sequence[int] | None = None) -> Maps[Tensor]:
+        """Encode a batch of frames and decode it from each prefix in
+        `prefixes` (default: the training prefixes of the configuration)."""
+        prefixes = self.cfg.prefixes if prefixes is None else prefixes
+        return self.decode(self.encode(self.inputs(frame)), prefixes)
 
     # ------------------------------------------------------------------ early exit
 
@@ -595,7 +593,7 @@ class Raven(nn.Module):
     @torch.no_grad()
     def infer_early_exit(
         self, x: Tensor, threshold: float | None = None
-    ) -> tuple[dict[str, Tensor], int]:
+    ) -> tuple[Maps[Tensor], int]:
         """Streaming inference on one frame, stopping at the early exit.
 
         Chirps are consumed in blocks of ``K``; after each block the novelty
@@ -610,7 +608,7 @@ class Raven(nn.Module):
             threshold: ``tau``; defaults to the configured threshold.
 
         Returns:
-            The decoded maps and the number of chirps consumed.
+            The maps decoded at the exit, and the number of chirps consumed.
         """
         block, state, latents = self.cfg.exit_block, None, []
         for start in range(0, x.shape[1], block):
@@ -620,7 +618,7 @@ class Raven(nn.Module):
             if self.novelty(z, bank).nanmean() <= self._threshold(threshold):
                 break
         z = torch.cat(latents, dim=1)
-        return self.decode(z)[z.shape[1]], z.shape[1]
+        return self.decode(z), z.shape[1]
 
     # ------------------------------------------------------------------ accounting
 
@@ -659,3 +657,16 @@ class Raven(nn.Module):
             key: sum(stage[key] for stage in report.values()) for key in ("params", "macs")
         }
         return report
+
+
+def knee_threshold(curve: Sequence[float]) -> float:
+    """Early-exit threshold at the knee of a mean block-novelty curve.
+
+    The paper reads its threshold off the knee of the novelty curve of
+    non-test data: novelty falls quickly over the first chirps and then
+    levels out. The knee is taken as the block that lies farthest below the
+    straight line joining the first and the last block, and the threshold is
+    the mean novelty there, so that an average frame exits at the knee.
+    """
+    chord = torch.linspace(curve[0], curve[-1], len(curve), dtype=torch.float64)
+    return float(curve[int(torch.argmax(chord - torch.tensor(curve, dtype=torch.float64)))])

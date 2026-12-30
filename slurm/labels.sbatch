@@ -16,4 +16,4 @@ cd "$SLURM_SUBMIT_DIR"
 # One thread per worker process: the workers are the parallelism.
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
-uv run prepare_labels.py --config configs/tartanstar.yaml --workers "$SLURM_CPUS_PER_TASK" "$@"
+uv run prepare_labels.py --workers "$SLURM_CPUS_PER_TASK" "$@"

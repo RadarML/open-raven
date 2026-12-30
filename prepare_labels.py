@@ -1,46 +1,43 @@
 """Generate RAVEN's training targets for Tartan*.
 
-    uv run prepare_labels.py --config configs/tartanstar.yaml --workers 32
+    uv run prepare_labels.py --workers 32
 
 Writes one ``<trace>.npz`` per trace of the train and test splits to the
-config's ``data.labels`` directory (targets, and the recording's static radar
-background), together with ``summary.json`` (frames labelled and skipped per
-trace). Traces that already have a label file are skipped, so an interrupted
-run can simply be started again.
+configured ``data.labels`` directory (targets, and the recording's static
+radar background), together with ``summary.json`` (frames labelled and
+skipped per trace). Traces that already have a label file are skipped, so an
+interrupted run can simply be started again. Settings come from
+``configs/default.yaml`` (``data``, ``grid`` and ``labels``).
 """
 
-import argparse
 import json
 
-from raven.data import prepare_labels
-from raven.engine import Experiment
+import hydra
+import tyro
+
+from raven.data import load_splits, prepare_labels
+from raven.run import config
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument("--config", required=True, help="experiment file")
-    parser.add_argument("--workers", type=int, default=8, help="processes (one trace each)")
-    parser.add_argument("--traces", nargs="*", help="label only these traces")
-    parser.add_argument("--overwrite", action="store_true", help="redo existing label files")
-    parser.add_argument(
-        "--set", nargs="*", default=[], metavar="KEY=VALUE", help="config overrides"
-    )
-    args = parser.parse_args()
+def main(
+    workers: int = 8,
+    traces: list[str] | None = None,
+    overwrite: bool = False,
+    overrides: tuple[str, ...] = (),
+) -> None:
+    """Label the traces of every split.
 
-    experiment = Experiment.load(args.config, args.set)
-    data = experiment.raw["data"]
-    traces = args.traces or sorted(set().union(*experiment.splits.values()))
-    summary = prepare_labels(
-        data["root"],
-        data["labels"],
-        traces,
-        experiment.grid,
-        experiment.labels,
-        args.workers,
-        args.overwrite,
-    )
+    Args:
+        workers: processes (one trace each).
+        traces: label only these traces.
+        overwrite: redo existing label files.
+        overrides: Hydra overrides of the configuration, e.g. ``labels.max_tilt=30``.
+    """
+    cfg = config(overrides)
+    data = cfg.data
+    traces = traces or sorted(set().union(*load_splits(data.val_every).values()))
+    grid, labels = (hydra.utils.instantiate(cfg[k], _convert_="all") for k in ("grid", "labels"))
+    summary = prepare_labels(data.root, data.labels, traces, grid, labels, workers, overwrite)
     labelled = sum(tally.get("labelled", 0) for tally in summary.values())
     print(f"{labelled} frames labelled in {sum('labelled' in t for t in summary.values())} traces")
     for outcome in ("skipped", "failed"):
@@ -49,4 +46,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    tyro.cli(main)

@@ -2,26 +2,28 @@
 
 import dataclasses
 import math
-import os
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 
-from raven.model import Beamformer, Raven, RavenConfig
+from raven.model import Beamformer, Raven, RavenConfig, knee_threshold
 from raven.ssm import Mamba
 from raven.tasks import (
     DetectionMeter,
+    Frame,
+    Maps,
     PolarGrid,
+    RavenObjective,
     SegmentationMeter,
+    constant_mask,
     decode_detections,
-    detection_loss,
     encode_detections,
     focal_loss,
     freespace_mask,
     jaccard_loss,
-    raven_loss,
+    score_mask,
 )
 
 TINY = RavenConfig(
@@ -42,6 +44,23 @@ def _seed():
 
 def tiny_frame(batch: int = 2, cfg: RavenConfig = TINY) -> torch.Tensor:
     return torch.randn(batch, cfg.n_chirps, cfg.n_rx, cfg.n_samples, 2)
+
+
+def tiny_batch(batch: int = 2, cfg: RavenConfig = TINY) -> Frame:
+    """Frames with random samples, a background, and one object each."""
+    grid = PolarGrid(20.0, 100.0, cfg.det_shape, cfg.seg_shape)
+    objects = torch.tensor([[5.0, 10.0]]).expand(batch, 1, 2)
+    det = torch.from_numpy(encode_detections(objects[0].numpy(), grid))
+    return Frame(
+        iq=(tiny_frame(batch, cfg) * 100).to(torch.int16),
+        background=torch.randn(batch, cfg.n_rx, cfg.n_samples, 2),
+        det=det.expand(batch, *det.shape).clone(),
+        boundary=torch.full((batch, cfg.seg_shape[1]), 12.0),
+        objects=objects.clone(),
+        n_objects=torch.ones(batch, dtype=torch.int64),
+        trace=torch.zeros(batch, dtype=torch.int64),
+        frame=torch.arange(batch),
+    )
 
 
 # ------------------------------------------------------------------------- SSM
@@ -173,21 +192,31 @@ def test_mamba_matches_mamba_ssm_when_available():
 @pytest.mark.parametrize("cfg", [TINY, TINY_BEAMS], ids=["channels", "beams"])
 def test_output_shapes_and_gradients(cfg):
     model = Raven(cfg)
-    outputs = model(tiny_frame(cfg=cfg))
-    assert list(outputs) == list(cfg.prefixes)
-    for maps in outputs.values():
-        assert maps["det"].shape == (2, 3, *cfg.det_shape)
-        assert maps["seg"].shape == (2, 1, *cfg.seg_shape)
-    sum(m["det"].square().mean() + m["seg"].square().mean() for m in outputs.values()).backward()
+    batch = tiny_batch(cfg=cfg)
+    maps = model(batch)
+    assert maps.prefixes == cfg.prefixes
+    assert maps.det.shape == (2, len(cfg.prefixes), 3, *cfg.det_shape)
+    assert maps.seg.shape == (2, len(cfg.prefixes), *cfg.seg_shape)
+    # The input is the raw signal less the background.
+    x = batch.iq.float() - batch.background[:, None]
+    torch.testing.assert_close(model.decode(model.encode(x), cfg.prefixes).det, maps.det)
+    (maps.det.square().mean() + maps.seg.square().mean()).backward()
     for name, param in model.named_parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all(), name
         assert param.grad.abs().sum() > 0, f"{name} receives no gradient"
 
 
 def test_untrained_detector_predicts_the_prior():
-    maps = Raven(TINY, det_prior=0.01)(tiny_frame())[TINY.n_chirps]
+    det, _ = Raven(TINY, det_prior=0.01)(tiny_batch()).at(TINY.n_chirps)
     # The head bias dominates at initialisation, up to the (small) feature term.
-    assert torch.sigmoid(maps["det"][:, 0]).mean().item() == pytest.approx(0.01, abs=0.02)
+    assert torch.sigmoid(det[:, 0]).mean().item() == pytest.approx(0.01, abs=0.02)
+
+
+def test_model_from_keyword_configuration():
+    """How the Hydra configuration builds the model: fields as keyword arguments."""
+    fields = dataclasses.asdict(TINY)
+    model = Raven(**{k: list(v) if isinstance(v, tuple) else v for k, v in fields.items()})
+    assert model.cfg == TINY
 
 
 @pytest.mark.parametrize("cfg", [TINY, TINY_BEAMS], ids=["channels", "beams"])
@@ -205,11 +234,11 @@ def test_latents_are_causal_in_chirps(cfg):
 def test_prefix_decoding_uses_only_the_prefix():
     model = Raven(TINY).double().eval()
     x = tiny_frame().double()
-    outputs = model(x)
+    outputs = model.decode(model.encode(x), TINY.prefixes)
     for length in TINY.prefixes:
-        alone = model.decode(model.encode(x[:, :length]))[length]
-        for key in ("det", "seg"):
-            torch.testing.assert_close(alone[key], outputs[length][key], rtol=1e-8, atol=1e-10)
+        alone = model.decode(model.encode(x[:, :length]))
+        for a, b in zip(alone.at(length), outputs.at(length), strict=True):
+            torch.testing.assert_close(a, b, rtol=1e-8, atol=1e-10)
 
 
 def test_pool_then_project_equals_project_then_pool():
@@ -264,10 +293,10 @@ def test_streaming_early_exit_matches_batch_computation():
     for threshold in thresholds:
         length = int(model.exit_length(z, threshold))
         maps, consumed = model.infer_early_exit(x, threshold)
-        assert consumed == length
-        reference = model.decode(z, [length])[length]
-        for key in ("det", "seg"):
-            torch.testing.assert_close(maps[key], reference[key], rtol=1e-8, atol=1e-10)
+        assert consumed == length and maps.prefixes == (length,)
+        reference = model.decode(z, [length])
+        torch.testing.assert_close(maps.det, reference.det, rtol=1e-8, atol=1e-10)
+        torch.testing.assert_close(maps.seg, reference.seg, rtol=1e-8, atol=1e-10)
         lengths.add(length)
     assert {TINY.exit_block, TINY.n_chirps} <= lengths
     # Without an argument the configured threshold applies.
@@ -387,56 +416,55 @@ def test_chirp_tokens_keep_unit_scale_at_initialisation():
     assert 0.6 < tokens.square().mean().sqrt().item() < 1.2
 
 
-def test_experiment_overrides():
-    from raven.engine import Experiment
+def test_configuration():
+    import hydra
 
-    path = os.path.join(os.path.dirname(__file__), "..", "configs", "tartanstar.yaml")
-    overrides = [
-        "train.lr_final=1e-4",
-        "train.iterations=10",
-        "model.input_norm=global",
-        "data.background=false",
-        "train.val_prefixes=[32, 256]",
-    ]
-    experiment = Experiment.load(path, overrides)
-    train = experiment.raw["train"]
-    assert train["lr_final"] == 1e-4 and isinstance(train["lr_final"], float)
-    assert train["iterations"] == 10 and train["val_prefixes"] == [32, 256]
-    assert experiment.model.input_norm == "global" and experiment.raw["data"]["background"] is False
-    # The model's maps follow the grid, and the split file is resolved next to the config.
-    assert experiment.model.det_shape == experiment.grid.det_shape
-    assert os.path.isabs(experiment.raw["data"]["splits"])
-    assert not set(experiment.splits["val"]) & set(experiment.splits["train"])
-    with pytest.raises(KeyError, match="train.learning_rate"):
-        Experiment.load(path, ["train.learning_rate=1"])
+    from raven.run import config
+
+    def make(cfg, name):
+        return hydra.utils.instantiate(cfg[name], _convert_="all")
+
+    cfg = config(["meta.version=test"])
+    grid, model, labels = (make(cfg, k) for k in ("grid", "model", "labels"))
+    # The model's maps follow the grid, the labels' frame length follows the model.
+    assert model.cfg.det_shape == grid.det_shape == (128, 224)
+    assert model.cfg.seg_shape == grid.seg_shape and labels.n_chirps == model.cfg.n_chirps
+    assert labels.object_depth == (1.0, 3.0, 1.5, 5.0)
+    assert sum(p.numel() for p in model.parameters()) == 1_494_902
+    datasets = cfg.datamodule.dataset
+    assert [datasets[k].split for k in ("train", "val", "test")] == ["train", "val", "test"]
+    assert (datasets.train.stride, datasets.val.stride, datasets.test.stride) == (1, 4, 4)
+    assert datasets.val.samples == 2000 and "samples" not in datasets.test
+
+    variant = config(
+        [
+            "meta.version=test",
+            "model.front_end=beams",
+            "grid.det_radius=[1,22]",
+            "data.background=false",
+        ]
+    )
+    assert make(variant, "model").cfg.front_end == "beams"
+    assert make(variant, "grid").det_radius == (1, 22)
+    assert variant.datamodule.dataset.test.background is False
+    module = make(variant, "lightningmodule")
+    assert module.objective.grid.det_radius == (1, 22) and module.val_prefixes == (32, 64, 256)
+    transforms = make(variant, "transforms")
+    assert transforms.sample.grid.det_radius == (1, 22)
 
 
 def test_constant_mask_baseline():
-    from raven.engine import constant_mask, score_mask
-
-    class Frames:
-        def __init__(self, boundary: np.ndarray) -> None:
-            self.boundary = boundary.astype(np.float32)
-
-        def __len__(self) -> int:
-            return len(self.boundary)
-
-        def boundaries(self) -> np.ndarray:
-            return self.boundary
-
     width = GRID.seg_shape[1]
     # Free up to 10 m in two training frames out of three: the mask is "free below 10 m".
-    mask = constant_mask(Frames(np.repeat([[10.0], [10.0], [2.0]], width, axis=1)), GRID, chunk=2)
+    mask = constant_mask(np.repeat([[10.0], [10.0], [2.0]], width, axis=1).astype(np.float32), GRID)
     assert mask.shape == (1, *GRID.seg_shape)
-    same = score_mask(mask, Frames(np.full((5, width), 10.0)), GRID, chunk=2)
+    same = score_mask(mask, np.full((5, width), 10.0, np.float32), GRID, chunk=2)
     assert same["miou"] == pytest.approx(1.0)
-    half = score_mask(mask, Frames(np.full((5, width), 5.0)), GRID)
+    half = score_mask(mask, np.full((5, width), 5.0, np.float32), GRID)
     assert half["miou"] == pytest.approx(0.5, abs=0.01)
 
 
 def test_knee_of_the_novelty_curve():
-    from raven.engine import knee_threshold
-
     # Novelty drops over the first two blocks and then levels out.
     assert knee_threshold([1.0, 0.3, 0.2, 0.15, 0.12, 0.1, 0.09, 0.08]) == 0.3
     assert knee_threshold([0.9, 0.6, 0.2, 0.18, 0.17, 0.16, 0.15, 0.15]) == 0.2
@@ -566,13 +594,13 @@ def test_freespace_mask_and_segmentation_meter():
     boundary[0, :112] = 5.0
     boundary[1] = 0.0
     mask = freespace_mask(boundary, GRID)
-    assert mask.shape == (2, 1, 256, 224)
-    assert mask[0, 0, :, 200].all() and not mask[1].any()
-    assert mask[0, 0, :, 0].sum() == 64  # 5 m of 20 m at 256 range bins
+    assert mask.shape == (2, 256, 224)
+    assert mask[0, :, 200].all() and not mask[1].any()
+    assert mask[0, :, 0].sum() == 64  # 5 m of 20 m at 256 range bins
 
     meter = SegmentationMeter()
     logits = torch.where(mask > 0, 5.0, -5.0)
-    logits[0, 0, :, 112:] = -5.0  # miss the fully free half of frame 0
+    logits[0, :, 112:] = -5.0  # miss the fully free half of frame 0
     meter.update(logits, mask)
     result = meter.compute()
     expected = 64 * 112 / (64 * 112 + 256 * 112)
@@ -588,25 +616,132 @@ def test_loss_terms():
          -(p[2] ** 2) * (1 - p[2]).log()])  # fmt: skip
     torch.testing.assert_close(focal_loss(logit, target), expected)
 
-    objects = np.array([[5.0, 0.0], [12.0, -20.0]], dtype=np.float32)
-    det_target = torch.from_numpy(encode_detections(objects, GRID))[None].repeat(2, 1, 1, 1)
-    classification, regression = detection_loss(perfect_prediction(det_target), det_target)
-    assert classification.item() < 1e-6 and regression.item() == 0
-
-    wrong = perfect_prediction(det_target)
-    wrong[:, 1:] += 0.5  # |error| = 0.5 < 1 -> smooth-L1 = 0.5 * 0.25 per channel
-    _, regression = detection_loss(wrong, det_target)
-    assert regression.item() == pytest.approx(2 * 0.125)
-
     seg_target = freespace_mask(torch.full((2, 224), 7.0), GRID)
-    assert jaccard_loss(torch.where(seg_target > 0, 30.0, -30.0), seg_target).item() < 1e-6
-    assert jaccard_loss(torch.where(seg_target > 0, -30.0, 30.0), seg_target).item() > 0.99
+    assert jaccard_loss(torch.where(seg_target > 0, 30.0, -30.0), seg_target).max() < 1e-6
+    assert jaccard_loss(torch.where(seg_target > 0, -30.0, 30.0), seg_target).min() > 0.99
 
-    outputs = {
-        8: {"det": wrong, "seg": torch.zeros_like(seg_target)},
-        16: {"det": wrong, "seg": torch.zeros_like(seg_target)},
+
+def objective_inputs(objects: list[np.ndarray], prefixes=(8, 16)) -> tuple[Frame, Maps]:
+    """Targets for frames with the given objects, and noisy predictions at `prefixes`."""
+    det = torch.stack([torch.from_numpy(encode_detections(o, GRID)) for o in objects])
+    n = len(objects)
+    frames = Frame(
+        iq=torch.zeros(n, 1),
+        background=torch.zeros(n, 1),
+        det=det,
+        boundary=torch.rand(n, 224) * 20,
+        objects=torch.zeros(n, 1, 2),
+        n_objects=torch.zeros(n),
+        trace=torch.zeros(n),
+        frame=torch.arange(n),
+    )
+    maps = Maps(
+        det=torch.randn(n, len(prefixes), *det.shape[1:]),
+        seg=torch.randn(n, len(prefixes), *GRID.seg_shape),
+        prefixes=tuple(prefixes),
+    )
+    return frames, maps
+
+
+def test_objective_matches_the_radial_loss():
+    """The batch mean of the per-frame loss is RADIal's batch loss, in which the
+    regression is normalised by the number of positive cells in the whole batch."""
+    objects = [np.array([[5.0, 0.0], [12.0, -20.0]]), np.zeros((0, 2)), np.array([[3.0, 9.0]])]
+    frames, maps = objective_inputs([o.astype(np.float32) for o in objects])
+    weights = (1.0, 10.0, 100.0)
+    loss, metrics = RavenObjective(GRID, weights)(frames, maps)
+    assert loss.shape == (3,) and set(metrics) == {
+        f"{k}/{n}" for k in ("cls", "reg", "seg") for n in (8, 16)
     }
-    total, log = raven_loss(outputs, det_target, seg_target, weights=(1.0, 10.0, 100.0))
-    per_prefix = log["cls/8"] + 10 * log["reg/8"] + 100 * log["seg/8"]
-    assert total.item() == pytest.approx(2 * per_prefix, rel=1e-5)
-    assert log["cls/8"] == log["cls/16"]
+
+    seg_target = freespace_mask(frames.boundary, GRID)
+    positive = frames.det[:, :1]
+    expected = 0.0
+    for length in (8, 16):
+        det, seg = maps.at(length)
+        classification = focal_loss(det[:, 0], frames.det[:, 0]).sum(dim=(1, 2)).mean()
+        regression = F.smooth_l1_loss(det[:, 1:] * positive, frames.det[:, 1:], reduction="sum")
+        regression = regression / positive.sum()
+        prob = torch.sigmoid(seg)
+        intersection = (prob * seg_target).sum(dim=(1, 2))
+        union = prob.sum(dim=(1, 2)) + seg_target.sum(dim=(1, 2)) - intersection
+        segmentation = (1 - (intersection + 1) / (union + 1)).mean()
+        expected = expected + weights[0] * classification + weights[1] * regression
+        expected = expected + weights[2] * segmentation
+        assert metrics[f"reg/{length}"].mean().item() == pytest.approx(regression.item(), rel=1e-5)
+    assert loss.mean().item() == pytest.approx(expected.item(), rel=1e-5)
+    # The frame without objects has no regression term.
+    assert metrics["reg/8"][1] == 0
+
+    # Perfect detection maps: no classification or regression loss.
+    perfect = perfect_prediction(frames.det)
+    maps = Maps(det=perfect[:, None], seg=maps.seg[:, :1], prefixes=(16,))
+    _, metrics = RavenObjective(GRID)(frames, maps)
+    assert metrics["cls/16"].max() < 1e-6 and metrics["reg/16"].max() == 0
+    images = RavenObjective(GRID, vis_config={"cols": 2, "width": 32, "height": 40}).visualizations(
+        frames, maps
+    )
+    assert images["freespace"].shape == (2 * 2 * 40, 2 * 32, 3)  # two rows of target + prediction
+    assert images["objectness"].dtype == np.uint8
+    maps.seg[0, 0] = torch.nan
+    with pytest.raises(FloatingPointError):
+        RavenObjective(GRID)(frames, maps)
+
+
+def test_learning_rate_schedule():
+    from raven.run import optimizer
+
+    lr, final, steps, warmup = 1e-4, 1e-5, 100, 10
+    parameter = torch.nn.Parameter(torch.zeros(1))
+    adam = optimizer([parameter], lr, 5e-6, steps, warmup, final)
+    seen = []
+    for _ in range(steps):
+        parameter.grad = torch.ones(1)
+        adam.step()
+        seen.append(adam.param_groups[0]["lr"])
+
+    def reference(step: int) -> float:  # the schedule of the original training loop
+        if step < warmup:
+            return lr * (step + 1) / warmup
+        progress = (step - warmup) / (steps - warmup)
+        return final + 0.5 * (lr - final) * (1 + math.cos(math.pi * progress))
+
+    np.testing.assert_allclose(seen, [reference(s) for s in range(steps)], rtol=1e-12)
+    # The step count is saved with the optimizer.
+    resumed = optimizer([parameter], lr, 5e-6, steps, warmup, final)
+    resumed.load_state_dict(adam.state_dict())
+    parameter.grad = torch.ones(1)
+    resumed.step()
+    assert resumed.param_groups[0]["step"] == steps
+
+
+def test_lightning_module_validates_whole_splits(tmp_path):
+    import lightning
+    from abstract_dataloader.ext.torch import Collate, Pipeline
+
+    from raven.run import RavenModule, optimizer
+
+    grid = PolarGrid(20.0, 100.0, TINY.det_shape, TINY.seg_shape)
+    module = RavenModule(
+        Raven(TINY),
+        RavenObjective(grid),
+        lambda p: optimizer(p, 1e-3, 0.0, 4, 2, 1e-4),
+        Pipeline(collate=Collate(mode="concat")),
+        val_prefixes=(8, 16),
+    )
+    frames = [tiny_batch(1) for _ in range(6)]
+    batches = torch.utils.data.DataLoader(
+        frames, batch_size=2, collate_fn=module.transforms.collate
+    )
+    trainer = lightning.Trainer(
+        accelerator="cpu", max_steps=4, val_check_interval=2, check_val_every_n_epoch=None,
+        num_sanity_val_steps=0, logger=False, enable_checkpointing=False,
+        enable_progress_bar=False, default_root_dir=tmp_path,
+    )  # fmt: skip
+    trainer.fit(module, batches, batches)
+    logged = trainer.callback_metrics
+    for name in ("miou", "F1", "mAP", "mAR"):
+        assert {f"{name}/8/val", f"{name}/16/val"} <= set(logged)
+    assert logged["score/val"] == pytest.approx(float(logged["miou/16/val"] + logged["F1/16/val"]))
+    assert {"loss/train_epoch", "grad_norm/train", "cls/8/val", "seg/16/val"} <= set(logged)
+    assert trainer.optimizers[0].param_groups[0]["step"] == 3  # four steps, counted from 0

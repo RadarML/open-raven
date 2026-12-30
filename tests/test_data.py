@@ -11,14 +11,20 @@ import pytest
 import yaml
 
 from raven.data import (
+    SPLITS,
     LabelConfig,
     RadarStream,
-    TartanFrames,
+    ToFrame,
     TraceLabeler,
+    as_frames,
+    boundaries,
+    dataset,
     freespace_boundary,
     increasing,
+    load_splits,
     locate_objects,
     prepare_labels,
+    radar,
     reconstruct_clock,
     trace_categories,
 )
@@ -80,14 +86,24 @@ def test_reconstructed_clock_follows_the_acquisition_times():
 
 
 def fake_radar(tmp_path, arrival: np.ndarray, complete: np.ndarray | None = None) -> RadarStream:
-    """A radar directory holding timing metadata only."""
+    """A radar directory holding metadata only (the modulation of Tartan*)."""
+    modulation = {
+        "frequency": 77.0,
+        "idle_time": 20.0,
+        "adc_start_time": 3.0,
+        "ramp_end_time": 136.25,
+        "tx_start_time": 1.0,
+        "freq_slope": 29.35,
+        "sample_rate": 4000,
+        "frame_period": PERIOD * 1e3,
+    }
     meta = {
         "n_tx": 3,
         "n_rx": 4,
         "n_fast": 1024,
         "n_slow": 1,
         "codec": {"iqz_chirps": 64},
-        "modulation": {"frame_period": PERIOD * 1e3},
+        "modulation": modulation,
     }
     (tmp_path / "meta.yaml").write_text(yaml.safe_dump(meta))
     complete = np.ones(len(arrival), dtype=bool) if complete is None else complete
@@ -239,11 +255,20 @@ def test_objects_are_located_by_their_nearest_range_cluster():
 
 
 def test_categories_are_read_from_the_split_file():
-    categories = trace_categories("configs/tartanstar_splits.yaml")
-    with open("configs/tartanstar_splits.yaml") as f:
+    categories = trace_categories()
+    with open(SPLITS) as f:
         index = yaml.safe_load(f)
     assert set(index["train"]) | set(index["test"]) <= set(categories)
     assert set(categories.values()) == {"indoor", "outdoor", "night", "offroad"}
+
+
+def test_validation_traces_are_held_out_of_training():
+    splits = load_splits(val_every=10)
+    with open(SPLITS) as f:
+        index = yaml.safe_load(f)
+    assert sorted(splits["train"] + splits["val"]) == sorted(index["train"])
+    assert not set(splits["val"]) & set(splits["train"])
+    assert len(splits["val"]) == len(index["train"]) // 10
 
 
 # ------------------------------------------------------------------ on the dataset
@@ -260,13 +285,14 @@ def test_frames_match_the_sdk_reader():
 
     path = os.path.join(ROOT, TRACE, "radar")
     reference = sensors.Radar(path, window=256)[37]
-    frame = RadarStream(path).read(37 * 256, 256)
+    frame = as_frames(radar(path, 256)[37 * 256].iq)[0]
     assert frame.shape == (256, 12, 512, 2) and frame.dtype == np.int16
     # SDK layout: (batch, t, slow, tx, rx, fast with I/Q interleaved).
     np.testing.assert_array_equal(frame.reshape(256, 3, 4, 1024), reference.iq[0, 0])
     # A window that starts inside a compressed block.
-    shifted = RadarStream(path).read(37 * 256 + 29, 256)
+    shifted = as_frames(radar(path, 256)[37 * 256 + 29].iq)[0]
     np.testing.assert_array_equal(shifted[: 256 - 29], frame[29:])
+    np.testing.assert_array_equal(RadarStream(path).read(37 * 256 + 29, 256), shifted)
 
 
 @pytest.mark.tartanstar
@@ -287,21 +313,23 @@ def test_labels_and_dataset_on_a_real_trace(tmp_path):
 
     sparse = LabelConfig(frame_stride=4000)
     summary = prepare_labels(ROOT, str(tmp_path), [TRACE], GRID, sparse)
-    dataset = TartanFrames(ROOT, str(tmp_path), [TRACE, "missing-trace"], GRID, 256)
-    assert len(dataset) == summary[TRACE]["labelled"] > 0
-    item = dataset[0]
-    assert item["x"].shape == (256, 12, 512, 2)
-    assert item["det"].shape == (3, 128, 224) and item["boundary"].shape == (224,)
-    assert int(item["n_objects"]) == len(dataset.objects(0))
-    assert dataset.boundaries().shape == (len(dataset), 224)
-    np.testing.assert_array_equal(dataset.boundaries()[0], item["boundary"].numpy())
+    # The training split, of which only this trace has a label file.
+    frames = dataset("train", GRID, 256, ROOT, str(tmp_path))
+    assert len(frames.traces) == 1 and len(frames) == summary[TRACE]["labelled"] > 0
+    sample = ToFrame(GRID)(frames[0])
+    stored = frames.traces[0]["labels"]
+    assert sample.iq.shape == (1, 256, 12, 512, 2) and sample.det.shape == (1, 3, 128, 224)
+    start = stored.labels["radar_start"][0]
+    np.testing.assert_array_equal(sample.iq[0], labeler.radar.read(start, 256))
+    assert int(sample.n_objects[0]) == len(stored.objects(0))
+    assert boundaries(frames.traces).shape == (len(frames), 224)
+    np.testing.assert_array_equal(boundaries(frames.traces)[0], sample.boundary[0])
     # Most of the raw signal is the recording's static background.
-    x, background = item["x"].float(), item["background"]
-    assert background.shape == (12, 512, 2)
-    assert (x - background).square().mean() < 0.5 * x.square().mean()
-    raw = TartanFrames(ROOT, str(tmp_path), [TRACE], GRID, 256, subtract_background=False)
-    assert not raw[0]["background"].any()
+    x, background = sample.iq.astype(np.float32), sample.background[:, None]
+    assert background.shape == (1, 1, 12, 512, 2)
+    assert np.square(x - background).mean() < 0.5 * np.square(x).mean()
+    raw = dataset("train", GRID, 256, ROOT, str(tmp_path), background=False)
+    assert not ToFrame(GRID)(raw[0]).background.any()
+    assert len(dataset("train", GRID, 256, ROOT, str(tmp_path), samples=1)) == 1
     with pytest.raises(ValueError, match="different grid"):
-        TartanFrames(
-            ROOT, str(tmp_path), [TRACE], PolarGrid(20.0, 100.0, (128, 224), (256, 224)), 256
-        )
+        dataset("train", PolarGrid(20.0, 100.0, (128, 224), (256, 224)), 256, ROOT, str(tmp_path))

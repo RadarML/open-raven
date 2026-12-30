@@ -34,8 +34,10 @@ instance mask locate it: the nearest well-supported range cluster is taken as
 the object (rejecting background seen through or around the mask) and its
 centroid becomes the object centre.
 
-`prepare_labels` writes one small ``.npz`` per trace; `TartanFrames` serves
-frames by reading the radar stream straight from the dataset.
+`prepare_labels` writes one small ``.npz`` per trace. `dataset` serves the
+frames as an `abstract_dataloader` dataset of `tartanstar.Trace` objects, each
+pairing the SDK's radar sensor with a `Labels` sensor over the label file;
+`ToFrame` turns their samples into a `raven.tasks.Frame`.
 """
 
 import dataclasses
@@ -43,24 +45,29 @@ import json
 import os
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from multiprocessing import Pool
 
 import cv2
 import numpy as np
-import torch
+import tartanstar
 import yaml
+from abstract_dataloader import abstract, generic, spec
+from abstract_dataloader.ext.sample import SampledDataset
 from scipy.ndimage import maximum_filter1d, minimum_filter, minimum_filter1d, uniform_filter
 from scipy.spatial.transform import Rotation, Slerp
 from tartanstar import sensors
-from tartanstar.sensors.utils import read_iqz
 from tartanstar.transforms import LidarXYZLut
 from tartanstar.types._utils import unbatch
 from tartanstar.utils import classes as taxonomy
 from tartanstar.utils.extrinsics import Extrinsics
 
-from .tasks import PolarGrid, encode_detections
+from .tasks import Frame, PolarGrid, _tuples, encode_detections
+
+SPLITS = os.path.join(os.path.dirname(__file__), "..", "configs", "tartanstar_splits.yaml")
+"""Tartan*'s official train/test traces, with the scene category of each."""
 
 OBJECT_CLASSES = ("person", "vehicle", "cycle", "large_vehicle")
 """Coarse Tartan* classes (`tartanstar.utils.classes.COARSE_CLASSES`) treated as objects."""
@@ -114,9 +121,8 @@ class LabelConfig:
     object_depth: tuple[float, ...] = (1.0, 3.0, 1.5, 5.0)
     background_blocks: int = 256
 
-    @classmethod
-    def from_dict(cls, values: dict) -> "LabelConfig":
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in values.items()})
+    def __post_init__(self) -> None:
+        _tuples(self)
 
 
 # ------------------------------------------------------------------ radar frames
@@ -158,35 +164,46 @@ def reconstruct_clock(
     return np.maximum.accumulate(times), staircase / period
 
 
+def radar(path: str, n_chirps: int) -> sensors.Radar:
+    """The SDK's radar sensor of a trace, with samples of `n_chirps` loops.
+
+    Sample ``i`` holds loops ``i .. i + n_chirps - 1`` (`as_frames` reshapes
+    it); Tartan*'s radar streams one chirp loop per SDK frame.
+    """
+    sensor = sensors.Radar(path, past=0, future=n_chirps - 1)
+    if sensor.metadata.modulation.shape[0] != 1:
+        raise ValueError("expected a continuous chirp stream (n_slow = 1)")
+    return sensor
+
+
+def as_frames(iq: np.ndarray) -> np.ndarray:
+    """SDK radar samples ``(batch, loops, 1, tx, rx, 2 * samples)`` int16 as
+    ``(batch, loops, tx * rx, samples, 2)``: TX-major virtual channels, I/Q last."""
+    batch, loops, _, n_tx, n_rx, n_fast = iq.shape
+    return iq.reshape(batch, loops, n_tx * n_rx, n_fast // 2, 2)
+
+
 class RadarStream:
-    """Random access to windows of chirp loops in a trace's ``radar`` sensor.
+    """Timing and static background of a trace's chirp-loop stream (for labels).
 
     Args:
         path: the ``radar`` directory of a trace.
     """
 
     def __init__(self, path: str) -> None:
+        self.path, self._readers = path, {1: radar(path, 1)}
         with open(os.path.join(path, "meta.yaml")) as f:
-            meta = yaml.safe_load(f)
-        self._index_path = os.path.join(path, "meta.npz")
-        self.iq_path = os.path.join(path, "iq")
-        with np.load(self._index_path) as index:
-            self.offsets: np.ndarray = index["offset"]
-        self.shape = (meta["n_tx"], meta["n_rx"], meta["n_fast"])
-        if meta["n_slow"] != 1:
-            raise ValueError("expected a continuous chirp stream (n_slow = 1)")
-        self.blob_loops = meta["codec"]["iqz_chirps"]
-        self.period = meta["modulation"]["frame_period"] * 1e-3
+            self.blob_loops = yaml.safe_load(f)["codec"]["iqz_chirps"]  # loops per stored block
+        self.period = float(self._readers[1].metadata.modulation.frame_period[0]) * 1e-3
 
     @cached_property
     def _timing(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Acquisition time, loss staircase and completeness of every loop.
 
-        Only needed to place windows, so it is loaded on first use.
+        Only needed to place windows, so it is computed on first use.
         """
-        with np.load(self._index_path) as index:
-            arrival, complete = index["ts"], index["complete"]
-        return *reconstruct_clock(arrival, self.period), complete
+        meta = self._readers[1].metadata
+        return *reconstruct_clock(meta.timestamps, self.period), meta.complete
 
     @property
     def times(self) -> np.ndarray:
@@ -240,17 +257,14 @@ class RadarStream:
             if complete[start : start + self.blob_loops].all():
                 averages.append(self.read(start, self.blob_loops).mean(axis=0, dtype=np.float64))
         if not averages:
-            raise ValueError(f"no complete block of chirp loops in {self.iq_path}")
+            raise ValueError(f"no complete block of chirp loops in {self.path}")
         return np.median(averages, axis=0).astype(np.float32)
 
     def read(self, start: int, n_chirps: int) -> np.ndarray:
-        """Read a frame as ``(n_chirps, n_tx * n_rx, samples, 2)`` int16 (I/Q last)."""
-        first = start // self.blob_loops
-        last = -(-(start + n_chirps) // self.blob_loops)
-        loops = read_iqz(self.iq_path, self.offsets[first : last + 1], self.shape, cache=False)
-        skip = start - first * self.blob_loops
-        n_tx, n_rx, n_fast = self.shape
-        return loops[skip : skip + n_chirps].reshape(n_chirps, n_tx * n_rx, n_fast // 2, 2)
+        """Read loops ``start .. start + n_chirps - 1`` as ``(n_chirps, tx * rx, samples, 2)``."""
+        if n_chirps not in self._readers:
+            self._readers[n_chirps] = radar(self.path, n_chirps)
+        return as_frames(self._readers[n_chirps][int(start)].iq)[0]
 
 
 # ------------------------------------------------------------------ label geometry
@@ -655,7 +669,7 @@ def prepare_labels(
 # ------------------------------------------------------------------ dataset
 
 
-def load_splits(path: str, val_every: int) -> dict[str, list[str]]:
+def load_splits(val_every: int = 10, path: str = SPLITS) -> dict[str, list[str]]:
     """Trace names per split.
 
     The file lists Tartan*'s official ``train`` and ``test`` traces (split by
@@ -672,7 +686,7 @@ def load_splits(path: str, val_every: int) -> dict[str, list[str]]:
     }
 
 
-def trace_categories(path: str) -> dict[str, str]:
+def trace_categories(path: str = SPLITS) -> dict[str, str]:
     """Scene category (indoor, outdoor, ...) of every trace in the split file.
 
     The official split file annotates each trace with a comment of the form
@@ -682,106 +696,134 @@ def trace_categories(path: str) -> dict[str, str]:
         return dict(re.findall(r'^\s*-\s*"([^"]+)"\s*#\s*(\w+)\s*\|', f.read(), flags=re.MULTILINE))
 
 
-class TartanFrames(torch.utils.data.Dataset):
-    """Radar frames with RAVEN targets.
+class Labels(abstract.Sensor[dict[str, np.ndarray], generic.Metadata]):
+    """The label file of a trace (`prepare_labels`), as a sensor whose samples
+    are its labelled frames.
 
-    Each item is a dict of tensors:
-
-    * ``x``: raw I/Q, ``(n_chirps, 12, 512, 2)`` int16;
-    * ``background``: the recording's static signal ``(12, 512, 2)`` float32,
-      to be subtracted from every chirp (zeros if `subtract_background` is off);
-    * ``det``: detection target ``(3, H', W')`` (see `encode_detections`);
-    * ``boundary``: free-space boundary per azimuth bin ``(W,)`` in metres
-      (see `raven.tasks.freespace_mask`);
-    * ``objects``: object centres ``(max_objects, 2)`` as (range, azimuth),
-      zero-padded, with ``n_objects`` valid rows;
-    * ``trace``, ``frame``: position of the item in the dataset.
+    A sample holds the frame's ``boundary`` and ``objects``, the recording's
+    ``background``, and the positions of the trace and the frame; ``labels``
+    holds the whole file.
 
     Args:
-        root: dataset directory holding the traces.
-        label_dir: directory written by `prepare_labels`.
-        traces: trace names; traces without a label file are ignored.
-        grid: the BEV grid; must be the one the labels were made for.
-        n_chirps: chirp loops per frame; must match the labels.
-        frame_stride: keep every this many labelled frames of each trace.
-        subtract_background: hand out the recording's static signal for
-            subtraction (see `RadarStream.background`).
-        max_objects: size of the padded ``objects`` array.
+        path: the label file.
+        grid: the BEV grid; must be the one the labels were made for (the
+            detection target's patch size is applied later and may differ).
+        n_chirps: the frame length; must match the labels.
+        background: hand out the recording's static signal for subtraction
+            (`RadarStream.background`); zeros otherwise.
+        trace: position of the trace in its dataset.
     """
 
     def __init__(
-        self,
-        root: str,
-        label_dir: str,
-        traces: list[str],
-        grid: PolarGrid,
-        n_chirps: int,
-        frame_stride: int = 1,
-        subtract_background: bool = True,
-        max_objects: int = 32,
+        self, path: str, grid: PolarGrid, n_chirps: int, background: bool = True, trace: int = 0
     ) -> None:
-        self.root, self.grid, self.n_chirps, self.max_objects = root, grid, n_chirps, max_objects
-        self.traces: list[str] = []
-        self.labels: list[dict[str, np.ndarray]] = []
-        index = []
-        for trace in traces:
-            path = os.path.join(label_dir, f"{trace}.npz")
-            if not os.path.exists(path):
-                continue
-            with np.load(path) as file:
-                meta = json.loads(str(file["meta"]))
-                # The detection target's patch size is applied when frames are read.
-                stored = PolarGrid.from_dict({**meta["grid"], "det_radius": grid.det_radius})
-                if stored != grid:
-                    raise ValueError(f"{path} was generated for a different grid")
-                if meta["labels"]["n_chirps"] != n_chirps:
-                    raise ValueError(f"{path} was generated for a different frame length")
-                labels = {key: file[key] for key in file.files if key != "meta"}
-            if not subtract_background:
-                labels["background"] = np.zeros_like(labels["background"])
-            frames = np.arange(0, len(labels["time"]), frame_stride)
-            index.append(np.stack([np.full_like(frames, len(self.traces)), frames], axis=1))
-            self.traces.append(trace)
-            self.labels.append(labels)
-        self.index = np.concatenate(index) if index else np.zeros((0, 2), np.int64)
-        self._streams: dict[int, RadarStream] = {}
+        self.trace = trace
+        with np.load(path) as file:
+            meta = json.loads(str(file["meta"]))
+            self.labels = {key: file[key] for key in file.files if key != "meta"}
+        if PolarGrid(**{**meta["grid"], "det_radius": grid.det_radius}) != grid:
+            raise ValueError(f"{path} was generated for a different grid")
+        if meta["labels"]["n_chirps"] != n_chirps:
+            raise ValueError(f"{path} was generated for a different frame length")
+        if not background:
+            self.labels["background"] = np.zeros_like(self.labels["background"])
+        name = os.path.basename(path).removesuffix(".npz")
+        super().__init__(generic.Metadata(timestamps=self.labels["time"]), name)
 
-    def __len__(self) -> int:
-        return len(self.index)
+    def objects(self, index: int) -> np.ndarray:
+        """Object centres ``(n, 2)`` of frame `index`."""
+        offset = self.labels["object_offset"]
+        return self.labels["objects"][offset[index] : offset[index + 1]]
 
-    def boundaries(self) -> np.ndarray:
-        """Free-space boundary ``(len(self), W)`` of every item, without reading the radar."""
-        parts = [
-            labels["boundary"][self.index[self.index[:, 0] == trace, 1]]
-            for trace, labels in enumerate(self.labels)
-        ]
-        empty = np.zeros((0, self.grid.seg_shape[1]), np.float32)
-        return np.concatenate(parts) if parts else empty
-
-    def objects(self, item: int) -> np.ndarray:
-        """Object centres ``(n, 2)`` of an item, without reading the radar."""
-        trace, frame = self.index[item]
-        labels = self.labels[trace]
-        return labels["objects"][
-            labels["object_offset"][frame] : labels["object_offset"][frame + 1]
-        ]
-
-    def __getitem__(self, item: int) -> dict[str, torch.Tensor]:
-        trace, frame = (int(v) for v in self.index[item])
-        if trace not in self._streams:
-            self._streams[trace] = RadarStream(os.path.join(self.root, self.traces[trace], "radar"))
-        labels = self.labels[trace]
-        x = self._streams[trace].read(int(labels["radar_start"][frame]), self.n_chirps)
-        objects = self.objects(item)[: self.max_objects]
-        padded = np.zeros((self.max_objects, 2), dtype=np.float32)
-        padded[: len(objects)] = objects
+    def __getitem__(self, index: int | np.integer) -> dict[str, np.ndarray]:
         return {
-            "x": torch.from_numpy(x),
-            "background": torch.from_numpy(labels["background"]),
-            "det": torch.from_numpy(encode_detections(objects, self.grid)),
-            "boundary": torch.from_numpy(labels["boundary"][frame]),
-            "objects": torch.from_numpy(padded),
-            "n_objects": torch.tensor(len(objects)),
-            "trace": torch.tensor(trace),
-            "frame": torch.tensor(frame),
+            "trace": np.int64(self.trace),
+            "frame": np.int64(index),
+            "boundary": self.labels["boundary"][index],
+            "objects": self.objects(index),
+            "background": self.labels["background"],
         }
+
+
+def dataset(
+    split: str,
+    grid: PolarGrid,
+    n_chirps: int,
+    root: str,
+    labels: str,
+    stride: int = 1,
+    samples: int | None = None,
+    background: bool = True,
+    val_every: int = 10,
+    iq: bool = True,
+) -> abstract.Dataset:
+    """Frames of a split, each a sample of ``{"radar": ..., "labels": ...}``.
+
+    Args:
+        split: ``train``, ``val`` or ``test`` (`load_splits`).
+        grid: the BEV grid.
+        n_chirps: chirp loops per frame.
+        root: dataset directory holding the traces.
+        labels: directory written by `prepare_labels`; traces without a
+            label file are left out.
+        stride: keep every `stride`-th labelled frame of each trace.
+        samples: keep this many frames, spread evenly over the split.
+        background: see `Labels`.
+        val_every: see `load_splits`.
+        iq: read the radar; without it, the traces hold their labels only
+            (enough for `boundaries`), and the radar's metadata, about 10
+            bytes per chirp loop of a trace, is not loaded.
+    """
+    traces = []
+    for name in load_splits(val_every)[split]:
+        path = os.path.join(labels, f"{name}.npz")
+        if not os.path.exists(path):
+            continue
+        frames = Labels(path, grid, n_chirps, background, trace=len(traces))
+        keep = np.arange(0, len(frames), stride)
+        streams, sync = {"labels": frames}, {"labels": keep}
+        if iq:
+            streams["radar"] = radar(os.path.join(root, name, "radar"), n_chirps)
+            sync["radar"] = frames.labels["radar_start"][keep]
+        traces.append(tartanstar.Trace(streams, sync, name=name))
+    frames = abstract.Dataset(traces)
+    if samples is None:
+        return frames
+    return SampledDataset(
+        frames, samples, mode=lambda n: np.arange(0, n, max(n // samples, 1))[:samples]
+    )
+
+
+def boundaries(traces: Iterable[abstract.Trace]) -> np.ndarray:
+    """Free-space boundary ``(n, W)`` of the frames of `traces` (of a `dataset`),
+    without reading the radar."""
+    return np.concatenate([t["labels"].labels["boundary"][t.indices["labels"]] for t in traces])
+
+
+class ToFrame(spec.Transform[dict, Frame[np.ndarray]]):
+    """Sample transform: a sample of `dataset` as a `raven.tasks.Frame` with a
+    batch axis of one, its detection target encoded on the grid.
+
+    Args:
+        grid: the BEV grid.
+        max_objects: size of the padded ``objects`` array.
+    """
+
+    def __init__(self, grid: PolarGrid, max_objects: int = 32) -> None:
+        self.grid, self.max_objects = grid, max_objects
+
+    def __call__(self, data: dict) -> Frame[np.ndarray]:
+        labels = data["labels"]
+        objects = labels["objects"][: self.max_objects]
+        padded = np.zeros((1, self.max_objects, 2), dtype=np.float32)
+        padded[0, : len(objects)] = objects
+        return Frame(
+            iq=as_frames(data["radar"].iq)[0][None],
+            background=labels["background"][None],
+            det=encode_detections(objects, self.grid)[None],
+            boundary=labels["boundary"][None],
+            objects=padded,
+            n_objects=np.array([len(objects)]),
+            trace=labels["trace"][None],
+            frame=labels["frame"][None],
+        )
