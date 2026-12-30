@@ -1,0 +1,9 @@
+[submodule "third_party/nrdk"]
+	path = third_party/nrdk
+	url = https://github.com/RadarML/nrdk.git
+[submodule "third_party/red-rover"]
+	path = third_party/red-rover
+	url = https://github.com/RadarML/red-rover.git
+[submodule "third_party/abstract-dataloader"]
+	path = third_party/abstract-dataloader
+	url = https://github.com/RadarML/abstract-dataloader.git

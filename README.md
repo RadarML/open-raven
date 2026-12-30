@@ -34,6 +34,7 @@ comparable** with the paper's tables.
 | `configs/tartanstar_splits.yaml` | Official Tartan\* train/test split (copied from the SDK) |
 | `slurm/*.sbatch` | One job script per pipeline step, and `sweep.sbatch` for the 50 k-iteration comparison runs |
 | `tests/` | Unit tests (synthetic) and dataset integration tests |
+| `third_party/` | Git submodules of the radarML infrastructure, each pinned to a release: [`nrdk`](https://github.com/RadarML/nrdk) v0.4.1, [`red-rover`](https://github.com/RadarML/red-rover) v0.3.5, [`abstract-dataloader`](https://github.com/RadarML/abstract-dataloader) v0.5.0. Not used by the code yet, and not part of the uv environment |
 
 ## Running
 
@@ -42,6 +43,7 @@ declares the dependencies, `uv.lock` pins them, and every command goes through
 `uv run`.
 
 ```sh
+git submodule update --init   # third_party/ (or clone with --recurse-submodules)
 uv sync                       # Python 3.12, PyTorch 2.12, the Tartan* SDK (needs SSH access to it)
 uv run pytest                 # dataset tests are skipped where Tartan* is not mounted
 

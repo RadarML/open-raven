@@ -33,6 +33,7 @@ markers = ["tartanstar: needs the Tartan* dataset on disk (skipped when absent)"
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["third_party"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
